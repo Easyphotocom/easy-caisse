@@ -376,6 +376,31 @@
   </div>
 </div>
 
+<!-- MODAL IMPORT CSV -->
+<div id="modal-csv" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:200;padding:16px;align-items:flex-end;">
+  <div style="background:#fff;border-radius:16px;padding:1.25rem;width:100%;max-height:80vh;overflow-y:auto;">
+    <div style="font-size:15px;font-weight:700;margin-bottom:4px;">📂 Import CSV borne</div>
+    <div id="csv-status" style="font-size:12px;color:#6b6b67;margin-bottom:12px;">Choisissez un fichier export de la borne CIC.</div>
+    <input type="file" id="csv-file-input" accept=".csv,.txt" style="display:none" onchange="parseCsvFile(this)">
+    <button class="btn-primary" style="margin-bottom:10px;" onclick="document.getElementById('csv-file-input').click()">Choisir le fichier CSV</button>
+
+    <div id="csv-preview" style="display:none;">
+      <div style="background:#f4f4f0;border-radius:10px;padding:12px;margin-bottom:12px;font-size:13px;">
+        <div style="font-weight:600;margin-bottom:6px;" id="csv-borne-name"></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+          <div><div style="font-size:10px;color:#6b6b67;">Période</div><div style="font-weight:600;font-size:12px;" id="csv-periode"></div></div>
+          <div><div style="font-size:10px;color:#6b6b67;">Total</div><div style="font-weight:600;" id="csv-total"></div></div>
+          <div><div style="font-size:10px;color:#1e40af;">💳 CB</div><div style="font-weight:600;color:#1e40af;" id="csv-cb"></div></div>
+          <div><div style="font-size:10px;color:#065f46;">💵 Espèces</div><div style="font-weight:600;color:#065f46;" id="csv-esp"></div></div>
+        </div>
+      </div>
+      <div style="font-size:12px;font-weight:600;color:#6b6b67;margin-bottom:8px;">Affecter à quel dépositaire ?</div>
+      <div id="csv-dep-list" style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;"></div>
+      <button class="btn-secondary" onclick="closeCsvModal()">Annuler</button>
+    </div>
+  </div>
+</div>
+
 <div class="bottom-nav">
   <button class="nav-btn active" id="nav-dep" onclick="goScreen('dep')">
     <span class="nav-btn-icon">🏪</span>
@@ -396,6 +421,10 @@
   <button class="nav-btn" id="nav-print" onclick="goScreen('print')">
     <span class="nav-btn-icon">🖨️</span>
     <span>PDF</span>
+  </button>
+  <button class="nav-btn" onclick="openCsvModal()">
+    <span class="nav-btn-icon">📂</span>
+    <span>Import</span>
   </button>
 </div>
 
@@ -1087,6 +1116,135 @@ function printRecapM(allData) {
     w.document.close();
     setTimeout(()=>{ w.focus(); w.print(); }, 400);
   }
+}
+
+// ── Import CSV ────────────────────────────────────────────────────
+let _csvData = null;
+
+function openCsvModal() {
+  document.getElementById('modal-csv').style.display = 'flex';
+  document.getElementById('csv-preview').style.display = 'none';
+  document.getElementById('csv-status').textContent = 'Choisissez un fichier export de la borne CIC.';
+  document.getElementById('csv-file-input').value = '';
+}
+
+function closeCsvModal() {
+  document.getElementById('modal-csv').style.display = 'none';
+  _csvData = null;
+}
+
+function parseCsvFile(input) {
+  const file = input.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = function(e) {
+    try {
+      const text = e.target.result;
+      const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+
+      // Lire le nom de la borne depuis la ligne d'en-tête
+      const headerLine = lines[0] || '';
+      const borneMatch = headerLine.match(/Numéro de borne\s*:\s*([^\t]+)/i);
+      const borneName = borneMatch ? borneMatch[1].trim() : 'Borne inconnue';
+
+      // Parser les lignes de transactions (format: date;mode;montant;type;nb)
+      let totalCB = 0, totalEsp = 0;
+      let minDate = null, maxDate = null;
+
+      lines.forEach(line => {
+        const parts = line.split(';');
+        if (parts.length < 3) return;
+        const mode = parts[1]?.trim();
+        const montantStr = parts[2]?.replace(/"/g,'').replace(',','.').trim();
+        const montant = parseFloat(montantStr);
+        if (isNaN(montant) || montant <= 0) return;
+        if (!['Ingenico','CoinMachine'].includes(mode)) return;
+
+        // Date : "2026 26/11 18:03"
+        const dateMatch = parts[0].match(/(\d{2})\/(\d{2})/);
+        if (dateMatch) {
+          const d = dateMatch[1], m = dateMatch[2];
+          const num = parseInt(m)*100 + parseInt(d);
+          if (minDate === null || num < minDate) { minDate = num; _csvMinRaw = `${d}/${m}`; }
+          if (maxDate === null || num > maxDate) { maxDate = num; _csvMaxRaw = `${d}/${m}`; }
+        }
+
+        if (mode === 'Ingenico') totalCB += montant;
+        if (mode === 'CoinMachine') totalEsp += montant;
+      });
+
+      const total = totalCB + totalEsp;
+      if (total === 0) { document.getElementById('csv-status').textContent = '⚠ Aucune transaction trouvée.'; return; }
+
+      // Extraire l'année depuis la ligne header ou les données
+      const yearMatch = lines[0].match(/\b(20\d{2})\b/) || (lines[1]||'').match(/^(\d{4})/);
+      const year = yearMatch ? yearMatch[1] : new Date().getFullYear();
+
+      _csvData = { borneName, totalCB: Math.round(totalCB*100)/100, totalEsp: Math.round(totalEsp*100)/100, total: Math.round(total*100)/100, dateFrom: _csvMinRaw+'/'+year, dateTo: _csvMaxRaw+'/'+year };
+
+      // Afficher le résumé
+      document.getElementById('csv-borne-name').textContent = '📍 ' + borneName;
+      document.getElementById('csv-periode').textContent = _csvData.dateFrom === _csvData.dateTo ? _csvData.dateFrom : _csvData.dateFrom + ' → ' + _csvData.dateTo;
+      document.getElementById('csv-total').textContent = fmt(_csvData.total);
+      document.getElementById('csv-cb').textContent = fmt(_csvData.totalCB);
+      document.getElementById('csv-esp').textContent = fmt(_csvData.totalEsp);
+
+      // Liste des dépositaires
+      const listEl = document.getElementById('csv-dep-list');
+      if (!deps.length) {
+        listEl.innerHTML = '<div class="empty-msg">Aucun dépositaire disponible.</div>';
+      } else {
+        listEl.innerHTML = deps.filter(d => d.actif !== false).map(d => `
+          <button class="dep-btn" onclick="applyCsvToDep('${d.id}')" style="text-align:left;">
+            <div>
+              <div class="dep-btn-name">${d.name}</div>
+              <div class="dep-btn-lieu">${d.lieu||''}</div>
+            </div>
+            <span class="dep-btn-pct">${d.pct}%</span>
+          </button>`).join('');
+      }
+
+      document.getElementById('csv-preview').style.display = 'block';
+      document.getElementById('csv-status').textContent = 'Fichier analysé. Choisissez le dépositaire :';
+    } catch(err) {
+      document.getElementById('csv-status').textContent = '⚠ Erreur de lecture : ' + err.message;
+    }
+  };
+  reader.readAsText(file, 'UTF-8');
+}
+
+let _csvMinRaw = '', _csvMaxRaw = '';
+
+function applyCsvToDep(depId) {
+  if (!_csvData) return;
+  selectDepM(depId); // sélectionne le dépositaire et va à l'écran saisie
+
+  // Remplir CB et espèces
+  setTimeout(() => {
+    const cbEl = document.getElementById('m-cb');
+    const espEl = document.getElementById('m-esp');
+    if (cbEl) { cbEl.value = _csvData.totalCB; }
+    if (espEl) { espEl.value = _csvData.totalEsp; }
+
+    // Remplir les dates (du / au)
+    const parseDate = str => { const p = str.split('/'); return { d: p[0], m: p[1], y: p[2] }; };
+    const d1 = parseDate(_csvData.dateFrom);
+    const d2 = parseDate(_csvData.dateTo);
+    const setSelDate = (dId, mId, yId, d, m, y) => {
+      const dEl = document.getElementById(dId);
+      const mEl = document.getElementById(mId);
+      const yEl = document.getElementById(yId);
+      if (dEl) dEl.value = d;
+      if (mEl) mEl.value = m;
+      if (yEl) yEl.value = y;
+    };
+    setSelDate('m-dd1','m-mm1','m-yyyy1', d1.d, d1.m, d1.y);
+    setSelDate('m-dd2','m-mm2','m-yyyy2', d2.d, d2.m, d2.y);
+
+    updateDispatchM();
+    closeCsvModal();
+    showToast('✓ CSV importé — vérifiez et enregistrez');
+  }, 300);
 }
 
 // Init
