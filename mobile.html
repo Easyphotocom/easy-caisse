@@ -693,7 +693,9 @@ function saveSaisie(){
   const reverserCBttc=Math.max(0,totalCB*(dep.pct/100)-fraisCB);
   const reverserCBht=Math.round((reverserCBttc/1.20)*100)/100;
   const reverser=reverserEsp+reverserCBht;
-  const entry={id:uid(),depId:currentDepId,date:dateHeure,periode,qtys,totalCB,totalEsp,total,nbJetons:nbJ,jetonVal,fraisCB,reverserEsp,reverserCBht,reverser,ts:Date.now()};
+  const csvLastTs = (_csvData && _csvData.csvLastTs) ? _csvData.csvLastTs : null;
+  const entry={id:uid(),depId:currentDepId,date:dateHeure,periode,qtys,totalCB,totalEsp,total,nbJetons:nbJ,jetonVal,fraisCB,reverserEsp,reverserCBht,reverser,ts:Date.now(),...(csvLastTs?{csvLastTs}:{})};
+  _csvData = null; // reset après enregistrement
   allEntries.unshift(entry);
   if(window.fbSave) window.fbSave('entries',entry.id,entry);
   // Reset
@@ -1120,17 +1122,36 @@ function printRecapM(allData) {
 
 // ── Import CSV ────────────────────────────────────────────────────
 let _csvData = null;
+let _csvMinRaw = '', _csvMaxRaw = '';
+let _csvAllTx = []; // toutes les transactions parsées du CSV courant
+
+// Convertit "YYYY JJ/MM HH:MM" → timestamp numérique comparable (YYYYMMDDHHmm)
+function csvTsToNum(dateStr) {
+  const m = dateStr.match(/(\d{4})\s+(\d{2})\/(\d{2})\s+(\d{2}):(\d{2})/);
+  if (!m) return 0;
+  return parseInt(m[1])*100000000 + parseInt(m[3])*1000000 + parseInt(m[2])*10000 + parseInt(m[4])*100 + parseInt(m[5]);
+}
+
+// Retourne le csvLastTs le plus élevé parmi les saisies d'un dépositaire
+function getLastCsvTs(depId) {
+  const entries = allEntries.filter(e => e.depId === depId && e.csvLastTs);
+  if (!entries.length) return 0;
+  return Math.max(...entries.map(e => e.csvLastTs));
+}
 
 function openCsvModal() {
   document.getElementById('modal-csv').style.display = 'flex';
   document.getElementById('csv-preview').style.display = 'none';
   document.getElementById('csv-status').textContent = 'Choisissez un fichier export de la borne CIC.';
   document.getElementById('csv-file-input').value = '';
+  _csvData = null;
+  _csvAllTx = [];
 }
 
 function closeCsvModal() {
   document.getElementById('modal-csv').style.display = 'none';
   _csvData = null;
+  _csvAllTx = [];
 }
 
 function parseCsvFile(input) {
@@ -1142,108 +1163,145 @@ function parseCsvFile(input) {
       const text = e.target.result;
       const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
 
-      // Lire le nom de la borne depuis la ligne d'en-tête
       const headerLine = lines[0] || '';
       const borneMatch = headerLine.match(/Numéro de borne\s*:\s*([^\t]+)/i);
       const borneName = borneMatch ? borneMatch[1].trim() : 'Borne inconnue';
+      const yearMatch = headerLine.match(/\b(20\d{2})\b/) || (lines[1]||'').match(/^(\d{4})/);
+      const year = yearMatch ? yearMatch[1] : new Date().getFullYear();
 
-      // Parser les lignes de transactions (format: date;mode;montant;type;nb)
-      let totalCB = 0, totalEsp = 0;
-      let minDate = null, maxDate = null;
-
+      // Parser toutes les transactions avec horodatage complet
+      _csvAllTx = [];
       lines.forEach(line => {
         const parts = line.split(';');
         if (parts.length < 3) return;
+        const rawDate = parts[0]?.trim();
         const mode = parts[1]?.trim();
         const montantStr = parts[2]?.replace(/"/g,'').replace(',','.').trim();
         const montant = parseFloat(montantStr);
         if (isNaN(montant) || montant <= 0) return;
         if (!['Ingenico','CoinMachine'].includes(mode)) return;
-
-        // Date : "2026 26/11 18:03"
-        const dateMatch = parts[0].match(/(\d{2})\/(\d{2})/);
-        if (dateMatch) {
-          const d = dateMatch[1], m = dateMatch[2];
-          const num = parseInt(m)*100 + parseInt(d);
-          if (minDate === null || num < minDate) { minDate = num; _csvMinRaw = `${d}/${m}`; }
-          if (maxDate === null || num > maxDate) { maxDate = num; _csvMaxRaw = `${d}/${m}`; }
-        }
-
-        if (mode === 'Ingenico') totalCB += montant;
-        if (mode === 'CoinMachine') totalEsp += montant;
+        // Reconstituer "YYYY JJ/MM HH:MM" depuis "YYYY JJ/MM HH:MM" (la date brute contient déjà l'année)
+        const fullDate = rawDate; // ex: "2026 26/11 18:03"
+        const tsNum = csvTsToNum(fullDate);
+        _csvAllTx.push({ rawDate: fullDate, tsNum, mode, montant });
       });
 
-      const total = totalCB + totalEsp;
-      if (total === 0) { document.getElementById('csv-status').textContent = '⚠ Aucune transaction trouvée.'; return; }
+      if (!_csvAllTx.length) {
+        document.getElementById('csv-status').textContent = '⚠ Aucune transaction trouvée.';
+        return;
+      }
 
-      // Extraire l'année depuis la ligne header ou les données
-      const yearMatch = lines[0].match(/\b(20\d{2})\b/) || (lines[1]||'').match(/^(\d{4})/);
-      const year = yearMatch ? yearMatch[1] : new Date().getFullYear();
+      // Totaux bruts du fichier complet
+      const totalCBBrut  = _csvAllTx.filter(t=>t.mode==='Ingenico').reduce((s,t)=>s+t.montant,0);
+      const totalEspBrut = _csvAllTx.filter(t=>t.mode==='CoinMachine').reduce((s,t)=>s+t.montant,0);
 
-      _csvData = { borneName, totalCB: Math.round(totalCB*100)/100, totalEsp: Math.round(totalEsp*100)/100, total: Math.round(total*100)/100, dateFrom: _csvMinRaw+'/'+year, dateTo: _csvMaxRaw+'/'+year };
+      // Dates min/max du fichier
+      const tsNums = _csvAllTx.map(t=>t.tsNum);
+      const txMin  = _csvAllTx.find(t=>t.tsNum===Math.min(...tsNums));
+      const txMax  = _csvAllTx.find(t=>t.tsNum===Math.max(...tsNums));
+      const dateFmt = raw => { const m2 = raw.match(/(\d{2})\/(\d{2})/); return m2 ? m2[1]+'/'+m2[2]+'/'+year : ''; };
+      _csvMinRaw = dateFmt(txMin.rawDate);
+      _csvMaxRaw = dateFmt(txMax.rawDate);
 
-      // Afficher le résumé
+      _csvData = {
+        borneName, year,
+        totalCBBrut:  Math.round(totalCBBrut*100)/100,
+        totalEspBrut: Math.round(totalEspBrut*100)/100,
+        totalBrut:    Math.round((totalCBBrut+totalEspBrut)*100)/100,
+        dateFrom: _csvMinRaw, dateTo: _csvMaxRaw
+      };
+
       document.getElementById('csv-borne-name').textContent = '📍 ' + borneName;
-      document.getElementById('csv-periode').textContent = _csvData.dateFrom === _csvData.dateTo ? _csvData.dateFrom : _csvData.dateFrom + ' → ' + _csvData.dateTo;
-      document.getElementById('csv-total').textContent = fmt(_csvData.total);
-      document.getElementById('csv-cb').textContent = fmt(_csvData.totalCB);
-      document.getElementById('csv-esp').textContent = fmt(_csvData.totalEsp);
+      document.getElementById('csv-periode').textContent = _csvMinRaw === _csvMaxRaw ? _csvMinRaw : _csvMinRaw + ' → ' + _csvMaxRaw;
+      document.getElementById('csv-total').textContent = fmt(_csvData.totalBrut);
+      document.getElementById('csv-cb').textContent    = fmt(_csvData.totalCBBrut);
+      document.getElementById('csv-esp').textContent   = fmt(_csvData.totalEspBrut);
 
-      // Liste des dépositaires
+      // Liste dépositaires avec aperçu déduplication
       const listEl = document.getElementById('csv-dep-list');
-      if (!deps.length) {
-        listEl.innerHTML = '<div class="empty-msg">Aucun dépositaire disponible.</div>';
+      const activeDeps = deps.filter(d => d.actif !== false);
+      if (!activeDeps.length) {
+        listEl.innerHTML = '<div style="color:#9b9b97;font-size:13px;">Aucun dépositaire disponible.</div>';
       } else {
-        listEl.innerHTML = deps.filter(d => d.actif !== false).map(d => `
-          <button class="dep-btn" onclick="applyCsvToDep('${d.id}')" style="text-align:left;">
-            <div>
-              <div class="dep-btn-name">${d.name}</div>
-              <div class="dep-btn-lieu">${d.lieu||''}</div>
+        listEl.innerHTML = activeDeps.map(d => {
+          const lastTs  = getLastCsvTs(d.id);
+          const newTx   = lastTs ? _csvAllTx.filter(t=>t.tsNum > lastTs) : _csvAllTx;
+          const ignored = _csvAllTx.length - newTx.length;
+          const newCB   = Math.round(newTx.filter(t=>t.mode==='Ingenico').reduce((s,t)=>s+t.montant,0)*100)/100;
+          const newEsp  = Math.round(newTx.filter(t=>t.mode==='CoinMachine').reduce((s,t)=>s+t.montant,0)*100)/100;
+          const badge = ignored > 0
+            ? `<div style="margin-top:6px;font-size:11px;background:#fef3c7;border:1px solid #fcd34d;border-radius:6px;padding:5px 8px;color:#92400e;">⚠️ ${ignored} transaction${ignored>1?'s':''} ignorée${ignored>1?'s':''} (déjà importée${ignored>1?'s':''})<br>Nouvelles : 💳 ${fmt(newCB)} + 💵 ${fmt(newEsp)} = <strong>${fmt(newCB+newEsp)}</strong></div>`
+            : `<div style="margin-top:6px;font-size:11px;color:#065f46;">✓ Toutes les transactions sont nouvelles</div>`;
+          return `<button class="dep-btn" onclick="applyCsvToDep('${d.id}')" style="text-align:left;flex-direction:column;align-items:flex-start;">
+            <div style="display:flex;justify-content:space-between;width:100%;align-items:center;">
+              <div><div class="dep-btn-name">${d.name}</div><div class="dep-btn-lieu">${d.lieu||''}</div></div>
+              <span class="dep-btn-pct">${d.pct}%</span>
             </div>
-            <span class="dep-btn-pct">${d.pct}%</span>
-          </button>`).join('');
+            ${badge}
+          </button>`;
+        }).join('');
       }
 
       document.getElementById('csv-preview').style.display = 'block';
-      document.getElementById('csv-status').textContent = 'Fichier analysé. Choisissez le dépositaire :';
+      document.getElementById('csv-status').textContent = 'Fichier analysé. Choisissez le dépositaire :';
     } catch(err) {
-      document.getElementById('csv-status').textContent = '⚠ Erreur de lecture : ' + err.message;
+      document.getElementById('csv-status').textContent = '⚠ Erreur : ' + err.message;
     }
   };
   reader.readAsText(file, 'UTF-8');
 }
 
-let _csvMinRaw = '', _csvMaxRaw = '';
-
 function applyCsvToDep(depId) {
   if (!_csvData) return;
-  selectDepM(depId); // sélectionne le dépositaire et va à l'écran saisie
 
-  // Remplir CB et espèces
+  const lastTs = getLastCsvTs(depId);
+  const newTx  = lastTs ? _csvAllTx.filter(t => t.tsNum > lastTs) : _csvAllTx;
+
+  if (!newTx.length) {
+    showToast('⚠ Toutes les transactions sont déjà importées');
+    return;
+  }
+
+  const totalCB  = Math.round(newTx.filter(t=>t.mode==='Ingenico').reduce((s,t)=>s+t.montant,0)*100)/100;
+  const totalEsp = Math.round(newTx.filter(t=>t.mode==='CoinMachine').reduce((s,t)=>s+t.montant,0)*100)/100;
+  const lastTsNew = Math.max(...newTx.map(t=>t.tsNum));
+
+  // Dates des nouvelles transactions uniquement
+  const tsNums  = newTx.map(t=>t.tsNum);
+  const txMin   = newTx.find(t=>t.tsNum===Math.min(...tsNums));
+  const txMax   = newTx.find(t=>t.tsNum===Math.max(...tsNums));
+  const dateFmt = raw => { const m = raw.match(/(\d{2})\/(\d{2})/); return m ? m[1]+'/'+m[2]+'/'+_csvData.year : ''; };
+  const dateFrom = dateFmt(txMin.rawDate);
+  const dateTo   = dateFmt(txMax.rawDate);
+
+  _csvData.csvLastTs = lastTsNew;
+  _csvData.dateFrom  = dateFrom;
+  _csvData.dateTo    = dateTo;
+
+  selectDepM(depId);
+
   setTimeout(() => {
-    const cbEl = document.getElementById('m-cb');
+    const cbEl  = document.getElementById('m-cb');
     const espEl = document.getElementById('m-esp');
-    if (cbEl) { cbEl.value = _csvData.totalCB; }
-    if (espEl) { espEl.value = _csvData.totalEsp; }
+    if (cbEl)  cbEl.value  = totalCB;
+    if (espEl) espEl.value = totalEsp;
 
-    // Remplir les dates (du / au)
     const parseDate = str => { const p = str.split('/'); return { d: p[0], m: p[1], y: p[2] }; };
-    const d1 = parseDate(_csvData.dateFrom);
-    const d2 = parseDate(_csvData.dateTo);
-    const setSelDate = (dId, mId, yId, d, m, y) => {
-      const dEl = document.getElementById(dId);
-      const mEl = document.getElementById(mId);
-      const yEl = document.getElementById(yId);
-      if (dEl) dEl.value = d;
-      if (mEl) mEl.value = m;
-      if (yEl) yEl.value = y;
+    const d1 = parseDate(dateFrom);
+    const d2 = parseDate(dateTo);
+    const setS = (dId,mId,yId,d,m,y) => {
+      const dEl=document.getElementById(dId), mEl=document.getElementById(mId), yEl=document.getElementById(yId);
+      if(dEl) dEl.value=d; if(mEl) mEl.value=m; if(yEl) yEl.value=y;
     };
-    setSelDate('m-dd1','m-mm1','m-yyyy1', d1.d, d1.m, d1.y);
-    setSelDate('m-dd2','m-mm2','m-yyyy2', d2.d, d2.m, d2.y);
+    setS('m-dd1','m-mm1','m-yyyy1', d1.d, d1.m, d1.y);
+    setS('m-dd2','m-mm2','m-yyyy2', d2.d, d2.m, d2.y);
 
     updateDispatchM();
     closeCsvModal();
-    showToast('✓ CSV importé — vérifiez et enregistrez');
+    const ignored = _csvAllTx.length - newTx.length;
+    showToast(ignored > 0
+      ? `✓ Import : ${newTx.length} nouvelles tx (${ignored} ignorées)`
+      : '✓ CSV importé — vérifiez et enregistrez');
   }, 300);
 }
 
