@@ -366,6 +366,7 @@
 
   <div class="header">
     <div><div class="header-brand">Easy Caisse</div><div class="header-sub">Gestion des encaissements</div></div>
+    <button class="btn-sm primary" onclick="openCsvModal()" style="white-space:nowrap;">📂 Import CSV borne</button>
   </div>
 
   <!-- Gestion des dépositaires -->
@@ -628,6 +629,33 @@
     </div>
   </div>
 
+</div>
+
+<!-- MODAL IMPORT CSV BORNE -->
+<div id="modal-csv" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.45);z-index:300;align-items:center;justify-content:center;">
+  <div style="background:#fff;border-radius:16px;padding:1.5rem;width:100%;max-width:480px;max-height:90vh;overflow-y:auto;margin:1rem;box-shadow:0 20px 60px rgba(0,0,0,0.2);">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+      <div style="font-size:16px;font-weight:700;">📂 Import CSV borne</div>
+      <button onclick="closeCsvModal()" style="background:none;border:none;cursor:pointer;font-size:20px;color:#6b6b67;line-height:1;">×</button>
+    </div>
+    <div id="csv-status" style="font-size:12px;color:#6b6b67;margin-bottom:14px;">Choisissez un fichier export de la borne CIC.</div>
+    <input type="file" id="csv-file-input" accept=".csv,.txt" style="display:none" onchange="parseCsvFile(this)">
+    <button class="btn-sm primary" style="margin-bottom:12px;height:38px;padding:0 18px;" onclick="document.getElementById('csv-file-input').click()">Choisir le fichier CSV</button>
+    <div id="csv-preview" style="display:none;">
+      <div style="background:#f4f4f0;border-radius:10px;padding:14px;margin-bottom:14px;font-size:13px;">
+        <div style="font-weight:700;margin-bottom:8px;font-size:14px;" id="csv-borne-name"></div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <div><div style="font-size:11px;color:#6b6b67;">Période</div><div style="font-weight:600;" id="csv-periode"></div></div>
+          <div><div style="font-size:11px;color:#6b6b67;">Total encaissé</div><div style="font-weight:700;font-size:15px;" id="csv-total"></div></div>
+          <div><div style="font-size:11px;color:#1e40af;">💳 CB</div><div style="font-weight:700;color:#1e40af;" id="csv-cb"></div></div>
+          <div><div style="font-size:11px;color:#065f46;">💵 Espèces</div><div style="font-weight:700;color:#065f46;" id="csv-esp"></div></div>
+        </div>
+      </div>
+      <div style="font-size:12px;font-weight:600;color:#6b6b67;margin-bottom:10px;">Affecter à quel dépositaire ?</div>
+      <div id="csv-dep-list" style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;"></div>
+      <button class="btn-sm" onclick="closeCsvModal()" style="width:100%;height:36px;">Annuler</button>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -1769,6 +1797,143 @@ function initRecapSelects() {
   buildSelects('rp-dd2','rp-mm2','rp-yyyy2');
   buildSelects('date-dd1','date-mm1','date-yyyy1');
   buildSelects('date-dd2','date-mm2','date-yyyy2');
+}
+
+// ── Import CSV borne ──────────────────────────────────────────────
+let _csvData = null;
+let _csvMinRaw = '', _csvMaxRaw = '';
+
+function openCsvModal() {
+  document.getElementById('modal-csv').style.display = 'flex';
+  document.getElementById('csv-preview').style.display = 'none';
+  document.getElementById('csv-status').textContent = 'Choisissez un fichier export de la borne CIC.';
+  document.getElementById('csv-file-input').value = '';
+  _csvData = null;
+}
+
+function closeCsvModal() {
+  document.getElementById('modal-csv').style.display = 'none';
+  _csvData = null;
+}
+
+function parseCsvFile(input) {
+  const file = input.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = function(e) {
+    try {
+      const text = e.target.result;
+      const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+      const headerLine = lines[0] || '';
+      const borneMatch = headerLine.match(/Numéro de borne\s*:\s*([^\t]+)/i);
+      const borneName = borneMatch ? borneMatch[1].trim() : 'Borne inconnue';
+
+      let totalCB = 0, totalEsp = 0;
+      let minNum = null, maxNum = null;
+
+      lines.forEach(line => {
+        const parts = line.split(';');
+        if (parts.length < 3) return;
+        const mode = parts[1]?.trim();
+        const montantStr = parts[2]?.replace(/"/g,'').replace(',','.').trim();
+        const montant = parseFloat(montantStr);
+        if (isNaN(montant) || montant <= 0) return;
+        if (!['Ingenico','CoinMachine'].includes(mode)) return;
+        const dateMatch = parts[0].match(/(\d{2})\/(\d{2})/);
+        if (dateMatch) {
+          const d = dateMatch[1], m = dateMatch[2];
+          const num = parseInt(m)*100 + parseInt(d);
+          if (minNum === null || num < minNum) { minNum = num; _csvMinRaw = `${d}/${m}`; }
+          if (maxNum === null || num > maxNum) { maxNum = num; _csvMaxRaw = `${d}/${m}`; }
+        }
+        if (mode === 'Ingenico') totalCB += montant;
+        if (mode === 'CoinMachine') totalEsp += montant;
+      });
+
+      const total = totalCB + totalEsp;
+      if (total === 0) { document.getElementById('csv-status').textContent = '⚠ Aucune transaction trouvée.'; return; }
+
+      const yearMatch = lines[0].match(/\b(20\d{2})\b/) || (lines[1]||'').match(/^(\d{4})/);
+      const year = yearMatch ? yearMatch[1] : new Date().getFullYear();
+
+      _csvData = {
+        borneName,
+        totalCB: Math.round(totalCB*100)/100,
+        totalEsp: Math.round(totalEsp*100)/100,
+        total: Math.round(total*100)/100,
+        dateFrom: _csvMinRaw + '/' + year,
+        dateTo: _csvMaxRaw + '/' + year
+      };
+
+      document.getElementById('csv-borne-name').textContent = '📍 ' + borneName;
+      const periode = _csvData.dateFrom === _csvData.dateTo ? _csvData.dateFrom : _csvData.dateFrom + ' → ' + _csvData.dateTo;
+      document.getElementById('csv-periode').textContent = periode;
+      document.getElementById('csv-total').textContent = fmt(_csvData.total);
+      document.getElementById('csv-cb').textContent = fmt(_csvData.totalCB);
+      document.getElementById('csv-esp').textContent = fmt(_csvData.totalEsp);
+
+      const listEl = document.getElementById('csv-dep-list');
+      const activeDeps = deps.filter(d => d.actif !== false);
+      if (!activeDeps.length) {
+        listEl.innerHTML = '<div style="color:#9b9b97;font-size:13px;">Aucun dépositaire disponible.</div>';
+      } else {
+        listEl.innerHTML = activeDeps.map(d => `
+          <div style="background:#f9f9f7;border:1px solid #e0dfd8;border-radius:10px;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;cursor:pointer;" onclick="applyCsvToDep('${d.id}')">
+            <div>
+              <div style="font-weight:600;font-size:14px;">${d.name}</div>
+              <div style="font-size:12px;color:#6b6b67;">${d.lieu||''}</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <span style="font-size:12px;color:#6b6b67;">${d.pct}%</span>
+              <button class="btn-sm primary" style="pointer-events:none;">Choisir</button>
+            </div>
+          </div>`).join('');
+      }
+
+      document.getElementById('csv-preview').style.display = 'block';
+      document.getElementById('csv-status').textContent = 'Fichier analysé — choisissez le dépositaire :';
+    } catch(err) {
+      document.getElementById('csv-status').textContent = '⚠ Erreur : ' + err.message;
+    }
+  };
+  reader.readAsText(file, 'UTF-8');
+}
+
+function applyCsvToDep(depId) {
+  if (!_csvData) return;
+
+  // Sélectionner le dépositaire dans le select
+  const sel = document.getElementById('dep-select');
+  if (sel) { sel.value = depId; selectDep(depId); }
+
+  setTimeout(() => {
+    // CB et espèces
+    const cbEl = document.getElementById('d-cb');
+    const espEl = document.getElementById('d-esp');
+    if (cbEl) cbEl.value = _csvData.totalCB;
+    if (espEl) espEl.value = _csvData.totalEsp;
+
+    // Dates
+    const parseDate = str => { const p = str.split('/'); return { d: p[0], m: p[1], y: p[2] }; };
+    const d1 = parseDate(_csvData.dateFrom);
+    const d2 = parseDate(_csvData.dateTo);
+    ['date-dd1','date-mm1','date-yyyy1'].forEach((id, i) => {
+      const el = document.getElementById(id);
+      if (el) el.value = [d1.d, d1.m, d1.y][i];
+    });
+    ['date-dd2','date-mm2','date-yyyy2'].forEach((id, i) => {
+      const el = document.getElementById(id);
+      if (el) el.value = [d2.d, d2.m, d2.y][i];
+    });
+
+    update();
+    updateDispatch();
+    closeCsvModal();
+
+    // Scroll vers la zone de saisie
+    const zone = document.getElementById('saisie-zone');
+    if (zone) zone.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, 350);
 }
 
 // ── Init ──────────────────────────────────────────────────────────
